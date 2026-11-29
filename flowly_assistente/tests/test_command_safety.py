@@ -141,7 +141,7 @@ class FakeFlowlyAPI:
         if method == "GET" and path in ("/equipes/minhas", "/equipes"):
             return [{"_id": TEAM_ID, "nome": "Equipe Alfa"}]
         if method == "GET" and path.endswith("/membros"):
-            return [{"_id": "f" * 24, "nome": "Pessoa Ficticia"}]
+            return [{"_id": "f" * 24, "nome": "Pessoa Ficticia", "tipo": "user"}]
         if method == "GET" and path.endswith("/detalhes"):
             return {"tarefa": next(t for t in TASKS + self.backlog if t["_id"] == path.split("/")[2])}
         if method in ("POST", "PUT", "DELETE"):

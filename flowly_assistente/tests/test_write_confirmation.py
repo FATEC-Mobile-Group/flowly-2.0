@@ -575,16 +575,17 @@ class UnexpectedErrorsTests(WriteConfirmationTestCase):
 
     CREATE_TASK_UNTIL_TEAM = ("criar tarefa", "Relatório", "Resumo", "amanhã", "alta")
 
-    def test_team_reference_eu_in_task_creation_returns_json_and_writes_nothing(self):
+    def test_team_reference_eu_in_task_creation_asks_the_team_again_and_writes_nothing(self):
         for team_answer in ("eu", "mim", "para mim", "eu mesma"):
             with self.subTest(team_answer=team_answer):
                 ScopedConversationState(ConversationStateRepository(), USERS_BY_TOKEN["token-admin"]["_id"]).clear(
                     CONVERSATION_ID)
-                for step in self.CREATE_TASK_UNTIL_TEAM + (team_answer,):
+                for step in self.CREATE_TASK_UNTIL_TEAM:
                     self.send("token-admin", step)
-                payload, status = self.send("token-admin", "não")  # responsavel: ultimo passo -> preparo
-                self.assertEqual(status, 400, payload)
-                self.assertEqual(payload["error"], "api_error")
+                # PR #71: a recusa vem na propria pergunta da equipe, que continua aberta com o resto guardado.
+                payload, status = self.send("token-admin", team_answer)
+                self.assertEqual(status, 200, payload)
+                self.assertEqual(payload["conversation"]["next_param"], "equipe")
                 self.assertFalse(payload["action_executed"])
                 self.assertIn("Diga o nome da equipe", payload["reply_text"])
                 self.assertNotIn("team_id", json.dumps(payload))

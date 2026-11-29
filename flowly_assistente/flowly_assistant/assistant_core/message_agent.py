@@ -11,6 +11,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from flowly_assistant.api_client import APIError, FlowlyAPIClient
 from flowly_assistant.api_config import configured_api_base_url
+from flowly_assistant.assistant_core.references import FieldProblem, api_length, stored_team_name, team_name
 from flowly_assistant.assistant_core.rest_assistant import (
     PROFILE_UNKNOWN_REPLY,
     assistant_from_http_body,
@@ -52,6 +53,7 @@ from flowly_assistant.task_queries import (
     metadata,
     selection_metadata,
     task_card,
+    today_local,
     urgent_follow_up,
 )
 from flowly_assistant.operations_client import OPERATIONS_SECRET_ENV
@@ -404,6 +406,48 @@ EXECUTABLE_PARAMS = {
 PARAM_TEXT_LIMITS = {"nome": 120, "descricao": 2000, "texto": 2000}
 PARAM_LABELS = {"nome": "o nome", "descricao": "a descrição", "texto": "o texto"}
 SUMMARY_LIMIT = 4000
+# Descricao longa na fala: o resumo da tela e a operacao gravada trazem o texto inteiro. Ler 2000 caracteres em voz
+# alta leva mais que o prazo da confirmacao (2 minutos), entao a fala diz o tamanho e o comeco, e avisa isso.
+SPOKEN_DESCRIPTION_LIMIT = 300
+SPOKEN_DESCRIPTION_START = 120
+_SUMMARY_DESCRIPTION_RE = re.compile(r'com a descrição "(.*)", na equipe "', re.DOTALL)
+# Falhas passageiras durante a coleta: a pergunta continua aberta e a resposta nao vira valor.
+RETRYABLE_PREPARE_ERRORS = frozenset({"service_unavailable", "user_type_unknown", "unauthorized", "internal_error"})
+
+
+def _valid_due_date(value: str) -> bool:
+    try:
+        return bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", value)) and bool(date.fromisoformat(value))
+    except ValueError:
+        return False
+
+
+def _due_date_problem(value: str) -> str:
+    return (f'Não entendi a data de entrega "{value}". Diga uma data como 25/06/2026, hoje ou amanhã. '
+            "Nada foi alterado.")
+
+
+def _text_limit_problem(name: str, value: str) -> Optional[str]:
+    limit = PARAM_TEXT_LIMITS.get(name)
+    if not limit or api_length(value) <= limit:
+        return None
+    # Nunca cortado em silencio: o pedido volta para reformular.
+    return (f"{PARAM_LABELS[name].capitalize()} tem {api_length(value)} caracteres e o limite é {limit}. "
+            "Envie uma versão mais curta. Nada foi alterado.")
+
+
+def spoken_summary(text: str) -> str:
+    """Versao falada de um texto que cita o resumo: so a descricao longa e abreviada, dizendo que foi abreviada."""
+    found = _SUMMARY_DESCRIPTION_RE.search(text or "")
+    if not found or len(found.group(1)) <= SPOKEN_DESCRIPTION_LIMIT:
+        return text
+    description = " ".join(found.group(1).split())
+    start = description[:SPOKEN_DESCRIPTION_START].rsplit(" ", 1)[0]
+    spoken = (f'com uma descrição longa, de {len(found.group(1))} caracteres, que começa com "{start}" '
+              'e está completa no resumo da tela, na equipe "')
+    return text[:found.start()] + spoken + text[found.end():]
+
+
 SHARED_UNAVAILABLE_REPLY = (
     "As alterações pelo assistente estão indisponíveis no momento. Nada foi alterado. "
     "Você pode fazer essa alteração pelas telas do Flowly."
@@ -840,6 +884,17 @@ class MessageAgent:
             if merged_params.get(param):
                 merged_params[param] = strict_param_value(param, merged_params[param]) or ""
         missing = [p for p in match.command.required_params if not merged_params.get(p)]
+        if missing and match.command.key == "create_task":
+            # "criar tarefa X para amanhã": o prazo nao e o nome de uma pessoa.
+            if _valid_due_date(self._normalize_due_date(str(merged_params.get("user") or ""))):
+                merged_params.pop("user")
+                missing = [p for p in match.command.required_params if not merged_params.get(p)]
+            refusal = self._check_known_params(
+                conversation_id=conversation_id, command=match.command, params=merged_params,
+                event_id=event["id"], moderation_score=moderation.score, queue_result=queue_result,
+            )
+            if refusal is not None:
+                return refusal
         if missing:
             self.conversations.save(
                 conversation_id,
@@ -867,19 +922,17 @@ class MessageAgent:
                 queue_result=queue_result,
             )
             if not response.get("ok") and response.get("missing"):
-                # Valor recusado (data ambigua, texto longo demais): pergunta de novo so esse campo.
+                # Valor recusado (equipe ambigua, data invalida, texto longo demais): pergunta de novo so esse campo.
                 try:
-                    self.conversations.save(
-                        conversation_id,
-                        # O valor recusado (ex.: texto acima do limite) nao e guardado: a pergunta volta para ele.
-                        {"command_key": match.command.key, "missing": response["missing"],
-                         "params": {k: v for k, v in merged_params.items() if k not in response["missing"]}},
+                    return self._ask_again(
+                        conversation_id=conversation_id, command=match.command, params=merged_params,
+                        field=response["missing"][0], text=response["reply_text"], event_id=event["id"],
+                        moderation_score=moderation.score, queue_result=queue_result,
                     )
                 except ConversationStateRejected:
                     # O restante do pedido tambem nao cabe no contexto: a recusa acima continua verdadeira (nada
                     # alterado, enviar mais curto) e nada fica guardado; o pedido inteiro precisa ser refeito.
                     return response, response_status
-                response["conversation"] = {"id": conversation_id, "status": "awaiting_params"}
             return response, response_status
 
         command_payload, command_status = self.assistant.handle(command_content, supplied_params)
@@ -1038,7 +1091,26 @@ class MessageAgent:
                 missing=missing,
                 text=self._invalid_answer_question(missing[0]),
             )
-        params[missing[0]] = value
+        answered = missing[0]
+        if is_write_command(command):
+            if command.key == "create_task" and answered == "equipe" and value:
+                # O rotulo falado fica: "Equipe Web" e "Time Web" podem ser equipes diferentes.
+                value = " ".join(content.split()).strip(" :,-.!?")
+            try:
+                value = self._checked_answer(command, params, answered, value)
+            except FieldProblem as problem:
+                return self._ask_again(
+                    conversation_id=conversation_id, command=command, params=params, field=answered,
+                    text=str(problem), event_id=event_id, moderation_score=moderation_score, queue_result=queue_result,
+                )
+            except APIError as exc:
+                refusal, refusal_status = self.assistant.prepare_error(exc)
+                return self._write_refused(
+                    conversation_id=conversation_id, command=command, params=params, answered=answered,
+                    response=refusal, status=refusal_status, event_id=event_id, moderation_score=moderation_score,
+                    queue_result=queue_result,
+                )
+        params[answered] = value
         missing = [p for p in command.required_params if not params.get(p)]
         if missing:
             self.conversations.save(
@@ -1067,12 +1139,11 @@ class MessageAgent:
                 queue_result=queue_result,
             )
             if not response.get("ok"):
-                self.conversations.save(
-                    conversation_id,
-                    {"command_key": command.key, "missing": response.get("missing") or [],
-                     "params": {k: v for k, v in params.items() if k not in (response.get("missing") or [])}},
+                return self._write_refused(
+                    conversation_id=conversation_id, command=command, params=params, answered=answered,
+                    response=response, status=response_status, event_id=event_id, moderation_score=moderation_score,
+                    queue_result=queue_result,
                 )
-                response["conversation"] = {"id": conversation_id, "status": "awaiting_params"}
             return response, response_status
 
         utterance = f"{command.title} " + " ".join(f"{key} {value}" for key, value in params.items())
@@ -1102,6 +1173,141 @@ class MessageAgent:
             },
             **command_payload,
         }, 200 if command_payload.get("ok") else command_status
+
+    def _checked_answer(self, command: Command, params: Dict[str, Any], field: str, value: str) -> str:
+        """Confere uma resposta assim que ela e dada. FieldProblem: perguntar de novo; outra APIError: falha da API.
+
+        O preparo confere tudo outra vez antes do resumo; aqui e so para nao seguir perguntando com um valor que nao
+        serve. Por isso a ultima resposta nao consulta a API duas vezes, e quem nao e admin nao consulta nada.
+        """
+        too_long = _text_limit_problem(field, value)
+        if too_long:
+            raise FieldProblem(field, too_long)
+        if command.key != "create_task" or not value:
+            return value
+        if field == "dataEntrega" and not _valid_due_date(value):
+            raise FieldProblem(field, _due_date_problem(value))
+        if field not in ("equipe", "user") or value == "__none__":
+            return value
+        if not any(p != field and not params.get(p) for p in command.required_params):
+            return value
+        if self.assistant._detect_user_type(reuse=True) != "admin":
+            return value
+        if field == "equipe":
+            return self.assistant.resolve_task_team(value)[1]
+        if not params.get("equipe"):
+            return value
+        team_id, team = self.assistant.resolve_task_team(params["equipe"])
+        return self.assistant.resolve_task_assignee(value, team_id=team_id, team=team)[1]
+
+    def _check_known_params(
+        self,
+        *,
+        conversation_id: str,
+        command: Command,
+        params: Dict[str, Any],
+        event_id: str,
+        moderation_score: float,
+        queue_result: Dict[str, Any],
+    ) -> Optional[Tuple[Dict[str, Any], int]]:
+        """Valores que vieram na frase de um pedido incompleto: confere antes de perguntar o resto. None = tudo certo."""
+        for field in command.required_params:
+            if not params.get(field):
+                continue
+            params[field] = str(params[field])
+            try:
+                params[field] = self._checked_answer(command, params, field, params[field])
+            except FieldProblem as problem:
+                return self._ask_again(
+                    conversation_id=conversation_id, command=command, params=params, field=field, text=str(problem),
+                    event_id=event_id, moderation_score=moderation_score, queue_result=queue_result,
+                )
+            except APIError as exc:
+                refusal, status = self.assistant.prepare_error(exc)
+                return {
+                    "messageId": event_id,
+                    "moderation": {"allowed": True, "score": moderation_score},
+                    "queue": queue_result,
+                    "action_executed": False,
+                    **refusal,
+                }, status
+        return None
+
+    def _ask_again(
+        self,
+        *,
+        conversation_id: str,
+        command: Command,
+        params: Dict[str, Any],
+        field: str,
+        text: str,
+        event_id: str,
+        moderation_score: float,
+        queue_result: Dict[str, Any],
+    ) -> Tuple[Dict[str, Any], int]:
+        """Um campo precisa de outra resposta: guarda os demais e repete so essa pergunta. Nada e escrito."""
+        kept = {name: value for name, value in params.items() if name != field}
+        if field == "equipe" and kept.get("user") != "__none__":
+            kept.pop("user", None)  # responsavel de outra equipe nunca e reaproveitado; "sem responsável" continua
+        missing = [field] + [p for p in command.required_params if p != field and not kept.get(p)]
+        self.conversations.save(conversation_id, {"command_key": command.key, "params": kept, "missing": missing})
+        return self._awaiting_params_response(
+            event_id=event_id, moderation_score=moderation_score, queue_result=queue_result,
+            conversation_id=conversation_id, command_key=command.key, missing=missing, text=text,
+        )
+
+    def _write_refused(
+        self,
+        *,
+        conversation_id: str,
+        command: Command,
+        params: Dict[str, Any],
+        answered: str,
+        response: Dict[str, Any],
+        status: int,
+        event_id: str,
+        moderation_score: float,
+        queue_result: Dict[str, Any],
+    ) -> Tuple[Dict[str, Any], int]:
+        """Escrita nao preparada durante a coleta: campo a corrigir, falha passageira ou encerramento.
+
+        A conversa nunca fica com todos os campos preenchidos e sem confirmacao.
+        """
+        response = {
+            "messageId": event_id,
+            "moderation": {"allowed": True, "score": moderation_score},
+            "queue": queue_result,
+            "action_executed": False,
+            **response,
+        }
+        field = next(iter(response.get("missing") or []), None) or response.get("field")
+        if field in command.required_params and response.get("error") in ("invalid_params", "missing_params", "api_error"):
+            return self._ask_again(
+                conversation_id=conversation_id, command=command, params=params, field=field,
+                text=response["reply_text"], event_id=event_id, moderation_score=moderation_score,
+                queue_result=queue_result,
+            )
+        if response.get("conversation"):
+            # Desfecho da confirmacao compartilhada (ocupada, indisponivel, nao verificada...): vale o dela.
+            self.conversations.clear(conversation_id)
+            return response, status
+        if response.get("error") in RETRYABLE_PREPARE_ERRORS:
+            # Rede, sessao ou servidor: a resposta nao estava errada, so nao pode ser conferida. Fica a pergunta.
+            kept = {name: value for name, value in params.items() if name != answered}
+            missing = [answered] + [p for p in command.required_params if p != answered and not kept.get(p)]
+            self.conversations.save(conversation_id, {"command_key": command.key, "params": kept, "missing": missing})
+            text = f"{response['reply_text']} O que você já informou está guardado: repita a última resposta em " \
+                   "instantes, ou diga cancelar."
+            response.update(
+                reply_text=text,
+                tts=tts_payload(text, language=str(self.body.get("language") or "pt-BR")),
+                conversation={"id": conversation_id, "status": "awaiting_params", "command": command.key,
+                              "missing": missing, "next_param": answered},
+            )
+            return response, status
+        self.conversations.clear(conversation_id)
+        response["conversation"] = {"id": conversation_id, "status": "cancelled"}
+        return response, status
 
     def _prepare_follow_up(self, *, conversation_id: str, command_key: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         result = payload.get("result")
@@ -1321,19 +1527,11 @@ class MessageAgent:
                 continue  # equipe so ajudou a achar a tarefa; a atribuicao usa a tarefa
             if name == "user" and value != "__none__" and not is_object_id(value):
                 return {}, (name, "Não consegui identificar o responsável. Nada foi alterado. Diga o nome do usuário ou diga não.")
-            if name == "dataEntrega":
-                try:
-                    valid = bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", value)) and date.fromisoformat(value)
-                except ValueError:
-                    valid = False
-                if not valid:
-                    return {}, (name, f'Não entendi a data de entrega "{value}". Diga uma data como 25/06/2026, hoje '
-                                      "ou amanhã. Nada foi alterado.")
-            limit = PARAM_TEXT_LIMITS.get(name)
-            if limit and len(value) > limit:
-                # Nunca cortado em silencio: o pedido volta para reformular.
-                return {}, (name, f"{PARAM_LABELS[name].capitalize()} tem {len(value)} caracteres e o limite é {limit}. "
-                                  "Envie uma versão mais curta. Nada foi alterado.")
+            if name == "dataEntrega" and not _valid_due_date(value):
+                return {}, (name, _due_date_problem(value))
+            too_long = _text_limit_problem(name, value)
+            if too_long:
+                return {}, (name, too_long)
             params[name] = value
         return params, None
 
@@ -1350,9 +1548,13 @@ class MessageAgent:
     ) -> Tuple[Dict[str, Any], int]:
         """Cria a operacao na API e so entao pede a confirmacao (ou executa, se execute_now_text: resposta explicita
         a uma tarefa ja selecionada e mostrada)."""
-        summary = self._write_summary(command.key, resolved)
         exec_params, problem = self._executable_params(command.key, resolved)
-        if problem or len(summary) > SUMMARY_LIMIT:
+        # O resumo sai dos MESMOS parametros que vao para a operacao; do preparo so entram os rotulos da API.
+        labels = {name: value for name, value in resolved.items() if str(name).startswith("_")}
+        summary = "" if problem else self._write_summary(command.key, {**exec_params, **labels})
+        if not problem and not self._summary_shows(command.key, exec_params, labels, summary):
+            problem = ("", "Não consegui montar o resumo completo desse pedido. Nada foi alterado. Faça o pedido de novo.")
+        if problem or api_length(summary) > SUMMARY_LIMIT:
             field, text = problem or ("", "O pedido ficou longo demais para confirmar. Envie uma versão mais curta. Nada foi alterado.")
             return {
                 "ok": False,
@@ -1409,13 +1611,17 @@ class MessageAgent:
             else:
                 return finish("cancelled", "Não consegui preparar esse pedido. Nada foi alterado.", error="invalid_params", http=400)
 
+        if operation.get("summary") != summary \
+                or operation.get("paramsFingerprint") != params_fingerprint(command.key, exec_params):
+            # A operacao gravada nao e exatamente a que seria mostrada: nao apresenta nem executa.
+            return self._refuse_divergent_operation(operation, conversation_id, finish)
         self.conversations.clear(conversation_id)  # o estado local nao participa da confirmacao
         if execute_now_text is not None:
             return self._confirm_shared(
                 operation=operation, conversation_id=conversation_id, event_id=event_id,
                 moderation_score=moderation_score, queue_result=queue_result, success_text=execute_now_text,
             )
-        stored_summary = str(operation.get("summary") or summary)
+        stored_summary = summary
         text = (
             f"Confirme a operação: {stored_summary}. Nada foi alterado ainda. "
             'Para executar, diga "confirmar". Para desistir, diga "cancelar".'
@@ -1436,7 +1642,7 @@ class MessageAgent:
                 "summary": stored_summary,
             },
             "reply_text": text,
-            "tts": tts_payload(text, language=str(self.body.get("language") or "pt-BR")),
+            "tts": tts_payload(spoken_summary(text), language=str(self.body.get("language") or "pt-BR")),
         }, 200
 
     def _recover_created_operation(self, conversation_id: str, command_key: str, summary: str) -> Optional[Dict[str, Any]]:
@@ -1987,14 +2193,19 @@ class MessageAgent:
         task_name = f'tarefa "{task}"' if task else "tarefa indicada"
         task_text, of_task, in_task = f"a {task_name}", f"da {task_name}", f"na {task_name}"
         if command_key == "create_team":
-            return f'criar a equipe "{self.assistant._title_case_name(params.get("nome", ""))}"'
+            name = team_name(params.get("nome", ""))
+            stored = stored_team_name(name)
+            # A API ainda reescreve as maiusculas ("TI" -> "Ti"): o resumo diz o que sera de fato gravado.
+            return f'criar a equipe "{name}"' + ("" if stored == name else f' (o Flowly grava o nome como "{stored}")')
         if command_key == "create_task":
             team = params.get("_team_label")
             user_label = str(params.get("_user_label") or "").split(" (")[0].strip()
-            if params.get("user") == "__none__":
+            if params.get("user") in (None, "", "__none__"):
                 user_label = "sem responsável"
+            description = params.get("descricao")
             parts = [
                 f'criar a tarefa "{params.get("nome", "")}"',
+                f'com a descrição "{description}"' if description else "sem descrição",
                 f'na equipe "{team}"' if team else "na equipe indicada",
                 f"com entrega em {_short_date(params.get('dataEntrega')) or params.get('dataEntrega', '')}",
                 f"urgência {URGENCY_LABELS.get(params.get('urgencia', ''), params.get('urgencia', ''))}",
@@ -2014,6 +2225,18 @@ class MessageAgent:
             return f'adicionar a subtarefa "{params.get("descricao", "")}" {in_task}'
         command = next((cmd for cmd in self.parser.commands if cmd.key == command_key), None)
         return command.title if command else command_key
+
+    @staticmethod
+    def _summary_shows(command_key: str, params: Dict[str, str], labels: Dict[str, str], summary: str) -> bool:
+        """O resumo da criacao de tarefa mostra cada valor que sera gravado? Sem rotulo da API, nao ha resumo."""
+        if command_key != "create_task":
+            return True
+        shown = [params.get("nome"), params.get("descricao"), _short_date(params.get("dataEntrega")),
+                 URGENCY_LABELS.get(params.get("urgencia", "")), labels.get("_team_label")]
+        if params.get("user") not in (None, "", "__none__"):
+            shown.append(labels.get("_user_label"))
+        required = [value for index, value in enumerate(shown) if index != 1 or value]
+        return all(value and str(value) in summary for value in required)
 
     def _continue_task_selection(
         self,
@@ -2335,7 +2558,7 @@ class MessageAgent:
             "action_executed": action_executed,
             "conversation": {"id": conversation_id, "status": status},
             "reply_text": text,
-            "tts": tts_payload(spoken or text, language=str(self.body.get("language") or "pt-BR")),
+            "tts": tts_payload(spoken or spoken_summary(text), language=str(self.body.get("language") or "pt-BR")),
             **extra,
         }, 200 if ok else 400
 
@@ -2856,8 +3079,6 @@ class MessageAgent:
         raw = (value or "").strip()
         if param in {"nome", "descricao", "equipe", "user"}:
             raw = self._strip_spoken_label(raw, param)
-        if param == "descricao":
-            raw = self._strip_due_date_tail(raw)
         text = raw.lower().strip(" :,-")
         if param == "user":
             if text in {"nao", "não", "ninguem", "ninguém", "sem responsavel", "sem responsável"}:
@@ -2925,8 +3146,10 @@ class MessageAgent:
         )[0].strip(" :,-")
 
     def _normalize_due_date(self, value: str) -> str:
-        text = (value or "").strip().lower()
-        today = datetime.now().date()
+        text = (value or "").strip().lower().strip(" .,;:!?")
+        if _valid_due_date(text):  # ISO antes de dia/mes: "2026-05-06" nao e 05/06 nem 06/05
+            return text
+        today = today_local()  # dia civil de FLOWLY_TIMEZONE: o servidor roda em UTC
         if text in {"hoje", "para hoje"}:
             return today.isoformat()
         if text in {"amanha", "amanhã", "para amanha", "para amanhã"}:
@@ -2934,7 +3157,8 @@ class MessageAgent:
         if "semana que vem" in text or "proxima semana" in text or "próxima semana" in text:
             return (today + timedelta(days=7)).isoformat()
 
-        match = re.search(r"\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b", text)
+        # Ano so com 2 ou 4 digitos; sobra de digitos ("5/12/20266") nao vira data cortada.
+        match = re.search(r"(?<![\d/-])(\d{1,2})[/-](\d{1,2})(?:[/-](\d{4}|\d{2}))?(?![\d/-])", text)
         if match:
             day = int(match.group(1))
             month = int(match.group(2))
@@ -2942,19 +3166,10 @@ class MessageAgent:
             if year < 100:
                 year += 2000
             try:
-                return datetime(year, month, day).date().isoformat()
+                return date(year, month, day).isoformat()
             except ValueError:
                 return value
         return value
-
-    def _strip_due_date_tail(self, value: str) -> str:
-        text = " ".join((value or "").strip().split()).strip(" :,-")
-        return re.split(
-            r"\b(?:dataentrega|data\s+entrega|data\s+de\s+entrega|prazo|entrega|urg[eê]ncia|urgencia|equipe|time|respons[aá]vel|responsavel)\b",
-            text,
-            maxsplit=1,
-            flags=re.IGNORECASE,
-        )[0].strip(" :,-")
 
     def _enrich_event_team_context(self, event: Dict[str, Any], content: str) -> None:
         try:
