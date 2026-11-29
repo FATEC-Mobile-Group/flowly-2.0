@@ -437,6 +437,14 @@ def clean_labeled_value(value: str, labels: Tuple[str, ...]) -> str:
     return text
 
 
+def original_spelling(text: str, value: str) -> str:
+    """Devolve `value` (extraido em minusculas do fim da frase) com as maiusculas que a frase original tinha."""
+    source = " ".join((text or "").split())
+    lowered = source.lower()
+    start = lowered.rfind(value) if value and len(lowered) == len(source) else -1
+    return source[start:start + len(value)] if start >= 0 else value
+
+
 def remove_team_tail(value: str) -> str:
     text = _normalize(value)
     return re.split(r"\b(?:para|na|no|da|do)?\s*(?:equipe|time)\b", text, maxsplit=1)[0].strip(" :,-")
@@ -730,7 +738,12 @@ class CommandParser:
         if cmd.key == "create_team":
             nome = extract_free_text_after(text, ("equipe", "time"))
             if nome:
-                params["nome"] = clean_labeled_value(nome, ("nome", "chamada", "com nome"))
+                params["nome"] = original_spelling(text, clean_labeled_value(nome, ("nome", "chamada", "com nome")))
+            else:
+                # Sigla de duas letras escrita como sigla ("criar equipe QA"); minusculas seguem sendo perguntadas.
+                acronym = re.search(r"(?i:\b(?:equipe|time))\s+([A-Z][A-Z0-9])\W*$", text)
+                if acronym:
+                    params["nome"] = acronym.group(1)
 
         if cmd.key == "create_task":
             nome = extract_labeled_segment(

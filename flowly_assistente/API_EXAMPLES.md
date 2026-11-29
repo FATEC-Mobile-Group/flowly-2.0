@@ -127,7 +127,7 @@ def test_command_update_status():
 
     POST / e /assist so respondem consultas. Esperado: HTTP 403 com "error": "write_requires_confirmation";
     nada e alterado. Escritas pelo assistente usam POST /api/v1/messages (resumo + "confirmar") e ficam
-    desligadas por padrao (FLOWLY_ASSISTANT_WRITES_ENABLED; nao usar "true" em producao).
+    desligadas por padrao (FLOWLY_ASSISTANT_WRITES_ENABLED; pre-requisitos no README).
     """
     print("\n=== Comando: Atualizar Status (recusado na rota legada) ===")
     payload = {

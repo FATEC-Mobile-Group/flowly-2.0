@@ -8,6 +8,16 @@ from typing import Any, Dict, Optional, Tuple
 
 from flowly_assistant.api_client import APIError, APIResponse, FlowlyAPIClient
 from flowly_assistant.api_config import configured_api_base_url
+from flowly_assistant.assistant_core.references import (
+    FieldProblem,
+    NameMatch,
+    Option,
+    match_name,
+    quoted_names,
+    quoted_query,
+    single,
+    team_name,
+)
 from flowly_assistant.task_queries import TASK_QUERY_KEYS, build_reply, run_query
 from flowly_assistant.command_parser import (
     STRICT_PARAM_WORDS,
@@ -33,6 +43,12 @@ WRITE_REQUIRES_CONFIRMATION_REPLY = (
 )
 PROFILE_UNKNOWN_REPLY = "Não consegui confirmar o seu perfil agora, então nada foi alterado. Tente de novo em instantes."
 INTERNAL_ERROR_REPLY = "Ocorreu um erro inesperado. Nada foi alterado."
+# Falha ao consultar a API no preparo: nunca e tratada como campo mal preenchido.
+SERVICE_UNAVAILABLE_REPLY = "Não consegui consultar o Flowly agora para validar esse pedido. Nada foi alterado."
+SERVICE_FORBIDDEN_REPLY = "Você não tem permissão para consultar os dados desse pedido. Nada foi alterado."
+SERVICE_UNAUTHORIZED_REPLY = "Sua sessão não é mais válida. Entre novamente no Flowly. Nada foi alterado."
+SELF_REFERENCES = frozenset({"eu", "mim", "para mim", "pra mim", "eu mesmo", "eu mesma"})
+NO_ASSIGNEE_WORDS = frozenset({"nao", "não", "ninguem", "ninguém", "sem responsavel", "sem responsável"})
 
 
 def normalize(text: str) -> str:
@@ -256,15 +272,32 @@ class RestAssistant:
         if missing:
             return self._error("missing_params", "Faltam informações para esse comando. Nada foi alterado.", 400, missing=missing)
         try:
-            self._resolve_refs(resolved, user_type)
+            if command.key == "create_task":
+                self._resolve_task_creation_refs(resolved)
+            else:
+                self._resolve_refs(resolved, user_type)
         except APIError as exc:
-            return self._error("api_error", str(exc), 400, message=str(exc))
+            return self.prepare_error(exc)
         except Exception as exc:
             # Erro inesperado: resposta JSON segura, sem detalhes internos; nada foi alterado.
             if self.debug:
                 print(f"[ASSISTANT] internal_error (preparo): {type(exc).__name__}")
             return self._error("internal_error", INTERNAL_ERROR_REPLY, 500)
         return self._ok({"command": {"key": command.key, "title": command.title}, "user_type": user_type, "params": resolved})
+
+    def prepare_error(self, exc: APIError) -> Tuple[Dict[str, Any], int]:
+        """Recusa do preparo: campo a corrigir ("missing"/"field"), ou falha de rede, permissao ou servidor (sem
+        detalhe tecnico e sem apontar campo nenhum: a resposta da pessoa nao estava errada)."""
+        if isinstance(exc, FieldProblem):
+            return self._error("invalid_params", str(exc), 400, missing=[exc.field])
+        if exc.kind is None:  # erro de negocio do proprio assistente (ex.: tarefa nao encontrada pelo nome)
+            field = getattr(exc, "field", None)
+            return self._error("api_error", str(exc), 400, message=str(exc), **({"field": field} if field else {}))
+        if exc.category == "unauthenticated":
+            return self._error("unauthorized", SERVICE_UNAUTHORIZED_REPLY, 401)
+        if exc.category == "forbidden":
+            return self._error("forbidden", SERVICE_FORBIDDEN_REPLY, 403)
+        return self._error("service_unavailable", SERVICE_UNAVAILABLE_REPLY, 503)
 
     def execute_prepared(self, command: Command, params: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
         """Executa uma escrita ja preparada e confirmada; refaz a verificacao de permissao antes de escrever."""
@@ -313,7 +346,7 @@ class RestAssistant:
         p = {str(k): str(v) for k, v in (params or {}).items()}
         key = idempotency_key
         if command_key == "create_team":
-            data = client.create_team(self._title_case_name(p["nome"]), idempotency_key=key)
+            data = client.create_team(team_name(p["nome"]), idempotency_key=key)
         elif command_key == "create_task":
             data = client.create_task(
                 descricao=p["nome"],
@@ -360,7 +393,7 @@ class RestAssistant:
 
     def _resolve_refs(self, params: Dict[str, str], user_type: str) -> None:
         if params.get("team_id") and not is_object_id(params["team_id"]):
-            team_id, label = self._resolve_team_ref(params["team_id"])
+            team_id, label = self._named("team_id", self._resolve_team_ref, params["team_id"])
             params["team_id"] = team_id
             params.setdefault("_team_label", label)
 
@@ -370,7 +403,10 @@ class RestAssistant:
             params.setdefault("_team_label", label)
 
         if params.get("task_id") and not is_object_id(params["task_id"]):
-            task_id, label = self._resolve_task_ref(user_type, params["task_id"], team_id=params.get("team_id") or params.get("equipe"))
+            task_id, label = self._named(
+                "task_id", self._resolve_task_ref, user_type, params["task_id"],
+                team_id=params.get("team_id") or params.get("equipe"),
+            )
             params["task_id"] = task_id
             params.setdefault("_task_label", label)
 
@@ -378,6 +414,123 @@ class RestAssistant:
             user_id, label = self._resolve_user_ref(params["user"], team_id=params.get("equipe") or params.get("team_id"))
             params["user"] = user_id
             params.setdefault("_user_label", label)
+
+    @staticmethod
+    def _named(field: str, resolve: Any, *args: Any, **kwargs: Any) -> Any:
+        """Marca o campo na recusa do proprio assistente; falha da API (kind preenchido) sobe como veio."""
+        try:
+            return resolve(*args, **kwargs)
+        except APIError as exc:
+            if exc.kind is None and not getattr(exc, "field", None):
+                exc.field = field
+            raise
+
+    # --- Criacao de tarefa: equipe e responsavel nunca sao escolhidos por aproximacao -----------------------------
+
+    def _resolve_task_creation_refs(self, params: Dict[str, str]) -> None:
+        """Equipe e responsavel da nova tarefa, sempre conferidos nas listas que a API devolve para este usuario.
+
+        Vale tambem para IDs: um ID vindo do cliente so e aceito se estiver nessas listas, e o rotulo mostrado no
+        resumo e sempre o da API.
+        """
+        params["equipe"], params["_team_label"] = self.resolve_task_team(params["equipe"])
+        params["user"], params["_user_label"] = self.resolve_task_assignee(
+            params["user"], team_id=params["equipe"], team=params["_team_label"])
+
+    def resolve_task_team(self, ref: str) -> Option:
+        """(id, nome) de UMA equipe da pessoa; FieldProblem se nao existir ou se houver mais de uma possivel."""
+        if normalize(ref) in SELF_REFERENCES:
+            raise FieldProblem("equipe", "Não entendi qual equipe. Diga o nome da equipe. Nada foi alterado.")
+        teams = self._options(self.api.list_my_teams())
+        if not teams:
+            raise FieldProblem("equipe", "Não encontrei nenhuma equipe sua para receber a tarefa. Nada foi alterado. "
+                                         "Para desistir, diga cancelar.")
+        if is_object_id(ref):
+            team = next((t for t in teams if t[0].lower() == ref.strip().lower()), None)
+            if team is None:
+                raise FieldProblem("equipe", f"Não encontrei essa equipe entre as suas. {self._available_teams(teams)} "
+                                             "Nada foi alterado. Para qual equipe?")
+            return team
+        found = match_name(ref, teams)
+        team = single(found)
+        if team is not None:
+            return team
+        if found.identical:
+            raise FieldProblem("equipe", f"Há mais de uma equipe chamada {quoted_names(found.matches)} e não consigo "
+                                         "distinguir qual é a certa, então não escolhi nenhuma. Nada foi alterado. "
+                                         "Diga outra equipe, ou crie essa tarefa pela tela de Tarefas do Flowly.")
+        if found.matches:
+            raise FieldProblem("equipe", f"Encontrei mais de uma equipe para {quoted_query(ref)}: "
+                                         f"{quoted_names(found.matches)}. Nada foi alterado. "
+                                         "Diga o nome completo da equipe.")
+        hint = (f"Você quis dizer {quoted_names(found.suggestions, 'ou')}?" if found.suggestions
+                else self._available_teams(teams))
+        raise FieldProblem("equipe", f"Não encontrei a equipe {quoted_query(ref)} entre as suas. {hint} "
+                                     "Nada foi alterado. Diga o nome da equipe.")
+
+    def resolve_task_assignee(self, ref: str, *, team_id: str, team: str) -> Option:
+        """(id, nome) de UM colaborador da equipe. Administrador nunca; ninguem de fora da equipe e consultado."""
+        query = normalize(ref)
+        if query == "__none__" or query in NO_ASSIGNEE_WORDS:
+            return "__none__", "sem responsável"
+        retry = "Nada foi alterado. Diga o nome de um colaborador da equipe, ou diga não para criar sem responsável."
+        if query in SELF_REFERENCES:
+            # So administradores criam tarefas, e administrador nao pode ser responsavel.
+            raise FieldProblem("user", "Administradores não podem ser responsáveis por tarefas. " + retry)
+        members = self.api.team_members(team_id)
+        if not isinstance(members, list):
+            raise APIError("Resposta inesperada dos membros da equipe", kind="invalid_response")
+        people = [m for m in members if isinstance(m, dict)]
+        # Fail-closed: so quem a API identifica como colaborador.
+        eligible_ids = {str(m.get("_id") or "") for m in people if str(m.get("tipo") or "").strip().lower() == "user"}
+        everyone = self._options(people)
+        eligible = [p for p in everyone if p[0] in eligible_ids]
+        if not eligible:
+            raise FieldProblem("user", f'A equipe "{team}" não tem colaboradores que possam ser responsáveis. Nada foi '
+                                       "alterado. Diga não para criar sem responsável, ou diga cancelar.")
+        if is_object_id(ref):
+            person = next((p for p in eligible if p[0].lower() == ref.strip().lower()), None)
+            if person is None:
+                raise FieldProblem("user", f'Essa pessoa não pode ser responsável por tarefas da equipe "{team}". ' + retry)
+            return person
+        # O nome e comparado com todos os membros: "Ana", administradora, nao pode virar "Ana Lima" por aproximacao.
+        found = match_name(ref, everyone)
+        allowed = NameMatch([p for p in found.matches if p[0] in eligible_ids], [])
+        person = single(allowed)
+        if person is not None:
+            return person
+        if found.matches and not allowed.matches:
+            raise FieldProblem("user", f"{quoted_names(found.matches)} não pode ser responsável por tarefas, porque "
+                                       "não tem perfil de colaborador. " + retry)
+        if allowed.identical:
+            raise FieldProblem("user", f'Há mais de uma pessoa chamada {quoted_names(allowed.matches)} na equipe "{team}" '
+                                       "e não consigo distinguir qual é a certa, então não escolhi nenhuma. " + retry)
+        if allowed.matches:
+            raise FieldProblem("user", f"Encontrei mais de uma pessoa para {quoted_query(ref)}: "
+                                       f"{quoted_names(allowed.matches)}. Nada foi alterado. "
+                                       "Diga o nome completo, ou diga não para criar sem responsável.")
+        close = [p for p in found.suggestions if p[0] in eligible_ids]
+        hint = (f"Você quis dizer {quoted_names(close, 'ou')}?" if close
+                else f"Colaboradores: {quoted_names(eligible)}.")
+        raise FieldProblem("user", f'Não encontrei {quoted_query(ref)} entre os colaboradores da equipe "{team}". '
+                                   f"{hint} {retry}")
+
+    @staticmethod
+    def _available_teams(teams: list) -> str:
+        return f"Suas equipes: {quoted_names(teams)}."
+
+    @staticmethod
+    def _options(items: Any) -> list:
+        """(id, nome) de cada item da lista da API. Outra coisa no lugar da lista e falha do servidor, nao do nome."""
+        if not isinstance(items, list):
+            raise APIError("Resposta inesperada da API", kind="invalid_response")
+        options = []
+        for item in items:
+            if isinstance(item, dict):
+                option = (str(item.get("_id") or "").strip(), str(item.get("nome") or "").strip())
+                if is_object_id(option[0]) and option[1] and option not in options:
+                    options.append(option)
+        return options
 
     def _resolve_team_ref(self, ref: str) -> Tuple[str, str]:
         query = normalize(ref)
@@ -513,7 +666,7 @@ class RestAssistant:
         if key == "team_messages":
             return self.api.team_messages(params["team_id"])
         if key == "create_team":
-            return self.api.create_team(self._title_case_name(params["nome"]))
+            return self.api.create_team(team_name(params["nome"]))
         if key == "task_details":
             return self.api.task_details(params["task_id"])
         if key == "add_comment":
@@ -563,14 +716,6 @@ class RestAssistant:
         combo_a = " ".join(sorted(intersection | diff_a))
         combo_b = " ".join(sorted(intersection | diff_b))
         return max(self._ratio(sect, combo_a), self._ratio(sect, combo_b), self._ratio(combo_a, combo_b))
-
-    def _title_case_name(self, value: str) -> str:
-        small_words = {"da", "de", "do", "das", "dos", "e"}
-        words = normalize(value).split()
-        titled = []
-        for idx, word in enumerate(words):
-            titled.append(word if idx > 0 and word in small_words else word[:1].upper() + word[1:])
-        return " ".join(titled)
 
     def _ok(self, payload: Dict[str, Any]) -> Tuple[Dict[str, Any], int]:
         return {"ok": True, **payload}, 200

@@ -9,13 +9,64 @@ Assistente virtual que interpreta comandos em linguagem natural (pt-BR) e consul
 - **Desligadas por padrão.** Criar, atribuir, mudar status, cronômetro, comentário e subtarefa pelo assistente só
   funcionam com `FLOWLY_ASSISTANT_WRITES_ENABLED=true`. Ausente, vazia ou com qualquer outro valor, o assistente responde
   que as alterações estão temporariamente indisponíveis e não envia POST, PUT, PATCH ou DELETE à API.
-- **Não use `FLOWLY_ASSISTANT_WRITES_ENABLED=true` em produção** enquanto a confirmação não for compartilhada entre
-  instâncias e as escritas não forem idempotentes. Hoje o estado da conversa fica em um arquivo local por instância.
-- Com a variável ligada, toda escrita mostra um resumo e só executa com "confirmar" em uma mensagem seguinte.
-- Exclusão nunca é feita pelo assistente.
+  Essa é a chave de desligamento: desligá-la também interrompe perguntas abertas e confirmações ainda não executadas.
+- **Estado atual:** as escritas estão habilitadas em produção e em homologação, por configuração do Cloud Run, depois de
+  verificados os pré-requisitos abaixo. O padrão do código e dos arquivos de exemplo continua desligado.
+- **Confirmação explícita.** A escrita é preparada só com leituras, o assistente mostra o resumo do que será gravado e só
+  executa com "confirmar" em uma mensagem seguinte, vinculada ao `operationId` daquele resumo.
+- **Confirmações compartilhadas.** O pedido preparado (resumo e parâmetros imutáveis) fica no MongoDB, através da API
+  (`/api/assistant/operations`), e não na instância. Qualquer instância pode confirmar ou cancelar; o claim é atômico, há
+  prazo para confirmar (2 minutos por padrão) e as execuções interrompidas têm recuperação controlada.
+- **Contexto compartilhado.** As perguntas em andamento também ficam na API (`/api/assistant/conversations`), por usuário e
+  conversa, com versão e expiração. Nenhum arquivo local participa da conversa nem da confirmação.
+- **Idempotência.** Toda escrita confirmada leva a `Idempotency-Key` da operação, a mesma em qualquer nova tentativa:
+  repetir "confirmar", trocar de instância ou perder uma resposta não duplica a alteração.
+- **Exceção existente.** Depois de listar e mostrar uma tarefa, responder "atribuir para mim" à tarefa já selecionada e
+  apresentada executa sem um segundo "confirmar". A operação continua registrada na API, com claim e `Idempotency-Key`.
+  Citar outra tarefa ou repetir a posição volta a exigir o resumo.
+- **Exclusão é permanentemente bloqueada no assistente**, com qualquer valor da variável.
 - `POST /api/v1/messages` é a rota usada pelo frontend. `POST /assist` e `POST /` (legado) continuam disponíveis só para
   **consultas**: nunca executam escritas, com qualquer valor da variável.
 - Nada disso afeta as operações normais feitas pelas telas do Flowly, que usam a API principal diretamente.
+
+### Operações por perfil
+
+A permissão é conferida no assistente (ao preparar e ao confirmar) e, por último, na API.
+
+| Operação | Administrador | Colaborador |
+|---|---|---|
+| Criar equipe | Sim | Não |
+| Criar tarefa | Sim | Não |
+| Comentar e adicionar subtarefa | Sim | Sim |
+| Atribuir para si, mudar status e cronômetro | Não | Sim |
+| Excluir | Bloqueado | Bloqueado |
+
+### Criação de tarefas e equipes
+
+- **Equipe:** procurada só entre as equipes da pessoa. **Responsável:** só entre os colaboradores da equipe escolhida;
+  administrador nunca é aceito. Um nome exato e único tem prioridade. Com mais de um candidato possível, o assistente
+  mostra as opções e pergunta de novo; nomes idênticos são recusados. IDs recebidos do cliente passam pelas mesmas listas.
+- **Resposta inválida:** só o campo errado é perguntado de novo, com o resto preservado, e dá para cancelar em qualquer
+  etapa. Trocar a equipe descarta o responsável anterior. Falha de rede, de permissão ou da API é informada como falha,
+  e não como resposta errada.
+- **Resumo:** nome, descrição, equipe, data, urgência e responsável (ou a ausência dele), montados dos mesmos parâmetros
+  gravados na operação. Limites: nome com 120 caracteres e descrição com 2000; acima disso o pedido volta, nunca é cortado.
+  Na fala, a descrição com mais de 300 caracteres é abreviada (e isso é dito); na tela e na operação ela fica completa.
+- **Datas:** "hoje", "amanhã" e datas sem ano usam o dia civil de `FLOWLY_TIMEZONE` (padrão `America/Sao_Paulo`).
+  "Semana que vem" são sete dias depois de hoje.
+- **Nome da equipe:** a grafia informada é mantida ("Gestão de TI", "DevOps"); só palavras inteiramente minúsculas ganham a
+  inicial maiúscula. **Limitação:** a API ainda reescreve as maiúsculas ao gravar ("Gestão de Ti"); quando isso muda o
+  nome, o resumo informa como ele ficará.
+
+### Pré-requisitos para ligar as escritas
+
+1. API publicada com as rotas `/api/assistant/operations` e `/api/assistant/conversations` e com idempotência nas escritas.
+2. `ASSISTANT_OPERATIONS_SECRET` idêntico na API e no assistente (43 caracteres ou mais), em gerenciador de segredos.
+3. MongoDB em replica set (a idempotência usa transações).
+4. Índices das coleções `AssistantOperation`, `AssistantConversation` e `IdempotencyKey` criados antes: esses modelos não
+   criam índices sozinhos, e a API responde 503 nas rotas internas enquanto faltar algum obrigatório.
+5. Criação, confirmação, cancelamento e repetição validados em homologação, com banco separado do de produção.
+6. Só então `FLOWLY_ASSISTANT_WRITES_ENABLED=true` no serviço. Para voltar atrás, basta desligar a variável.
 
 ## Requisitos
 
@@ -232,7 +283,7 @@ FLOWLY_CORS_ORIGIN=http://localhost:5173
 # Debug
 FLOWLY_DEBUG=false
 
-# Escritas pelo assistente: desligadas se ausente. Não usar "true" em produção (ver "Segurança das alterações").
+# Escritas pelo assistente: desligadas se ausente. Só ligar com os pré-requisitos de "Segurança das alterações".
 FLOWLY_ASSISTANT_WRITES_ENABLED=false
 ```
 
@@ -275,7 +326,8 @@ Além do endpoint legado `/assist` (só consultas), o agente expõe a arquitetur
   - publica evento de analytics se a mensagem for segura
   - classifica o comando e executa consultas na API backend
   - escritas: desligadas por padrão; com `FLOWLY_ASSISTANT_WRITES_ENABLED=true`, resumo + "confirmar"
-    (status `awaiting_confirmation`)
+    (status `awaiting_confirmation`, com o `operation_id` que a tela devolve ao confirmar)
+  - campo inválido ou ambíguo: status `awaiting_params`, com `next_param` indicando o que responder de novo
 
 - `GET /api/v1/admin/insights`
   - rota protegida para administradores
@@ -408,6 +460,6 @@ Para enxergar onde ele parou, habilite logs:
 - "buscar usuário joão"
 
 A assistente bloqueia comandos por hierarquia, como na API:
-- **admin**: criar/listar/editar/excluir equipes e criar/listar/editar/excluir tarefas
+- **admin**: criar e listar equipes e tarefas (editar e excluir, só pelas telas do Flowly)
 - **user**: rotas de minhas tarefas/backlog/status/cronômetro/atribuir para mim
 - **qualquer autenticado**: detalhes de tarefa, comentar, subtarefas, minhas equipes, perfil, listar/buscar users
